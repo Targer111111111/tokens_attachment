@@ -36,6 +36,100 @@ function calculateDamage(variables) {
     return { currentDamage, minDamage, maxDamage, amount, dice, mod };
 }
 
+// Вспомогательная функция проверки роста и гниения (d20)
+async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growConfig) {
+    const tokenText = initialToken.description || "";
+    const variables = parseTokenStats(tokenText);
+
+    const st = variables.st !== undefined ? variables.st : 0;
+    const com = variables.com !== undefined ? variables.com : 0;
+    const mod = variables.mod !== undefined ? variables.mod : 0;
+
+    // Бросаем st виртуальных кубиков d20 по отдельности
+    const rolls = [];
+    let rawTotal = 0;
+
+    for (let i = 0; i < st; i++) {
+        const roll = Math.floor(Math.random() * 20) + 1;
+        rolls.push(roll);
+        rawTotal += roll;
+    }
+
+    const finalVal = rawTotal + mod;
+
+    // Проверяем, выпала ли 1 хотя бы на одном d20
+    const isNaturalOne = rolls.includes(1);
+
+    console.log(
+        `Попытка роста (${growConfig.label}). Броски d20: [${rolls.join(", ")}] + mod(${mod}) = ${finalVal}. Нужно больше ${com}`
+    );
+
+    // 1. ПРИОРИТЕТНАЯ ПРОВЕРКА: Гниение при выпадении 1 (даже если finalVal > com)
+    if (isNaturalOne) {
+        const rottenWidth = 224;
+        const rottenHeight = 224;
+
+        const rottenPlant = buildImage(
+            {
+                width: rottenWidth,
+                height: rottenHeight,
+                url: new URL("media/rotten_plant.png", window.location.href).href,
+                mime: "image/png",
+            },
+            {
+                dpi: dpi,
+                offset: { x: rottenWidth / 2, y: rottenHeight / 2 }
+            }
+        )
+        .position(initialToken.position)
+        .scale({ x: dpi / rottenWidth, y: dpi / rottenHeight })
+        .layer("PROP")
+        .name("rotten_plant")
+        .build();
+
+        await OBR.scene.items.deleteItems([initialToken.id]);
+        await OBR.scene.items.addItems([rottenPlant]);
+        console.log(`Критическая неудача (выпала 1 на d20)! ${growConfig.label} сгнило -> rotten_plant`);
+        return;
+    }
+
+    // 2. ПРОВЕРКА РОСТА
+    if (finalVal > com) {
+        const grownPlant = buildImage(
+            {
+                width: texWidth,
+                height: texHeight,
+                url: new URL(growConfig.image, window.location.href).href,
+                mime: "image/png",
+            },
+            {
+                dpi: dpi,
+                offset: { x: texWidth / 2, y: texHeight / 2 }
+            }
+        )
+        .position(initialToken.position)
+        .scale({ x: dpi / texWidth, y: dpi / texHeight })
+        .layer("PROP")
+        .name(growConfig.name)
+        .description(initialToken.description)
+        .build();
+
+        await OBR.scene.items.deleteItems([initialToken.id]);
+        await OBR.scene.items.addItems([grownPlant]);
+        console.log(`Успех! Росток превратился в ${growConfig.name}`);
+    } 
+    // 3. ОБЫЧНАЯ НЕУДАЧА (прибавляем +4 к mod)
+    else {
+        const newMod = mod + 4;
+        await OBR.scene.items.updateItems([initialToken.id], (items) => {
+            for (let item of items) {
+                item.description = `st=${st} com=${com} mod=${newMod}`;
+            }
+        });
+        console.log(`Неудача. ${growConfig.label} не хватило очков. Новый mod=${newMod}`);
+    }
+}
+
 OBR.onReady(() => {
     // ===================================================================
     // 1. МЕНЮ INTERACT (Бомбы и Катушки Теслы)
@@ -301,57 +395,11 @@ OBR.onReady(() => {
             }
 
             if (initialName === "bamboo_young") {
-                const tokenText = initialToken.description || "";
-                const variables = parseTokenStats(tokenText);
-                
-                const st = variables.st !== undefined ? variables.st : 0;
-                const com = variables.com !== undefined ? variables.com : 0;
-                const mod = variables.mod !== undefined ? variables.mod : 0;
-
-                const min_gr = st + mod;
-                const max_gr = (st * 20) + mod;
-
-                let random_val = 0;
-                if (max_gr >= min_gr) {
-                    random_val = Math.floor(Math.random() * (max_gr - min_gr + 1)) + min_gr;
-                } else {
-                    random_val = min_gr;
-                }
-
-                console.log(`Попытка роста бамбука. Выпало: ${random_val} (Мин: ${min_gr}, Макс: ${max_gr}). Нужно больше ${com}`);
-
-                if (random_val > com) {
-                    const bambooGrow = buildImage(
-                        {
-                            width: texWidth,
-                            height: texHeight,
-                            url: new URL("media/bamboo_grow.png", window.location.href).href,
-                            mime: "image/png",
-                        },
-                        {
-                            dpi: dpi,
-                            offset: { x: texWidth / 2, y: texHeight / 2 }
-                        }
-                    )
-                    .position(initialToken.position)
-                    .scale({ x: dpi / texWidth, y: dpi / texHeight })
-                    .layer("PROP")
-                    .name("bamboo_grow")
-                    .description(initialToken.description)
-                    .build();
-
-                    await OBR.scene.items.deleteItems([initialToken.id]);
-                    await OBR.scene.items.addItems([bambooGrow]);
-                    console.log("Успех! Росток превратился в bamboo_grow");
-                } else {
-                    const newMod = mod + 4;
-                    await OBR.scene.items.updateItems([initialToken.id], (items) => {
-                        for (let item of items) {
-                            item.description = `st=${st} com=${com} mod=${newMod}`;
-                        }
-                    });
-                    console.log(`Неудача. Бамбуку не хватило очков. Новый mod=${newMod}`);
-                }
+                await processPlantGrowth(initialToken, dpi, texWidth, texHeight, {
+                    label: "Бамбук",
+                    name: "bamboo_grow",
+                    image: "media/bamboo_grow.png"
+                });
                 return;
             }
 
@@ -383,57 +431,11 @@ OBR.onReady(() => {
             }
 
             if (initialName === "aloe_young") {
-                const tokenText = initialToken.description || "";
-                const variables = parseTokenStats(tokenText);
-                
-                const st = variables.st !== undefined ? variables.st : 0;
-                const com = variables.com !== undefined ? variables.com : 0;
-                const mod = variables.mod !== undefined ? variables.mod : 0;
-
-                const min_gr = st + mod;
-                const max_gr = (st * 20) + mod;
-
-                let random_val = 0;
-                if (max_gr >= min_gr) {
-                    random_val = Math.floor(Math.random() * (max_gr - min_gr + 1)) + min_gr;
-                } else {
-                    random_val = min_gr;
-                }
-
-                console.log(`Попытка роста алоэ. Выпало: ${random_val} (Мин: ${min_gr}, Макс: ${max_gr}). Нужно больше ${com}`);
-
-                if (random_val > com) {
-                    const aloeGrow = buildImage(
-                        {
-                            width: texWidth,
-                            height: texHeight,
-                            url: new URL("media/aloe_grow.png", window.location.href).href,
-                            mime: "image/png",
-                        },
-                        {
-                            dpi: dpi,
-                            offset: { x: texWidth / 2, y: texHeight / 2 }
-                        }
-                    )
-                    .position(initialToken.position)
-                    .scale({ x: dpi / texWidth, y: dpi / texHeight })
-                    .layer("PROP")
-                    .name("aloe_grow")
-                    .description(initialToken.description)
-                    .build();
-
-                    await OBR.scene.items.deleteItems([initialToken.id]);
-                    await OBR.scene.items.addItems([aloeGrow]);
-                    console.log("Успех! Росток превратился в aloe_grow");
-                } else {
-                    const newMod = mod + 4;
-                    await OBR.scene.items.updateItems([initialToken.id], (items) => {
-                        for (let item of items) {
-                            item.description = `st=${st} com=${com} mod=${newMod}`;
-                        }
-                    });
-                    console.log(`Неудача. Алоэ не хватило очков. Новый mod=${newMod}`);
-                }
+                await processPlantGrowth(initialToken, dpi, texWidth, texHeight, {
+                    label: "Алоэ",
+                    name: "aloe_grow",
+                    image: "media/aloe_grow.png"
+                });
                 return;
             }
         }
@@ -442,7 +444,6 @@ OBR.onReady(() => {
     // ===================================================================
     // 3. АВТОПОСАДКА СЕМЯН (соприкосновение с plant_pot_icon)
     // ===================================================================
-    // Словарь семян: легко добавлять новые растения в будущем
     const SEED_CONFIG = {
         "bamboo_shoot": {
             name: "bamboo_young",
@@ -462,7 +463,6 @@ OBR.onReady(() => {
     OBR.scene.items.onChange(async (items) => {
         if (isPlanting || !items || items.length === 0) return;
 
-        // Быстро ищем на сцене пустые горшки и семена
         const pots = [];
         const seeds = [];
 
@@ -482,11 +482,8 @@ OBR.onReady(() => {
             }
         }
 
-        // Если на карте нет одновременно хотя бы одного горшка и семени — выходим
         if (pots.length === 0 || seeds.length === 0) return;
 
-        // Выполняем замену только от лица GM, чтобы в комнате с несколькими игроками
-        // скрипт не создал дубликаты ростков
         const role = await OBR.player.getRole();
         if (role !== "GM") return;
 
@@ -496,7 +493,6 @@ OBR.onReady(() => {
             const youngTexWidth = 224;
             const youngTexHeight = 224;
 
-            // Получаем реальные границы каждого горшка на карте
             const potBoundsMap = new Map();
             for (const pot of pots) {
                 potBoundsMap.set(pot.id, await OBR.scene.items.getItemBounds([pot.id]));
@@ -509,8 +505,6 @@ OBR.onReady(() => {
             for (const { item: seed, config } of seeds) {
                 const seedBounds = await OBR.scene.items.getItemBounds([seed.id]);
 
-                // Небольшой отступ внутрь (10% от размера семени), чтобы семя
-                // на соседней клетке случайно не сажалось при касании краем сетки
                 const marginX = seedBounds.width * 0.1;
                 const marginY = seedBounds.height * 0.1;
 
@@ -519,7 +513,6 @@ OBR.onReady(() => {
 
                     const potBounds = potBoundsMap.get(pot.id);
 
-                    // Проверяем пересечение границ семени и горшка
                     const isTouching =
                         (seedBounds.min.x + marginX) < potBounds.max.x &&
                         (seedBounds.max.x - marginX) > potBounds.min.x &&
@@ -531,11 +524,8 @@ OBR.onReady(() => {
                         processedPotIds.add(pot.id);
                         setTimeout(() => processedPotIds.delete(pot.id), 5000);
 
-                        // Удаляем и горшок, и потраченное семя
-                        // (Если семя НЕ нужно удалять — оставьте здесь только pot.id)
                         itemsToDelete.push(pot.id, seed.id);
 
-                        // Вычисляем точный центр горшка для спавна ростка
                         const potCenter = {
                             x: (potBounds.min.x + potBounds.max.x) / 2,
                             y: (potBounds.min.y + potBounds.max.y) / 2
@@ -562,7 +552,7 @@ OBR.onReady(() => {
 
                         itemsToAdd.push(youngPlant);
                         console.log(`Автопосадка: ${seed.name} -> ${config.name}`);
-                        break; // Одно семя занимает один горшок
+                        break;
                     }
                 }
             }
