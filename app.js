@@ -36,14 +36,63 @@ function calculateDamage(variables) {
     return { currentDamage, minDamage, maxDamage, amount, dice, mod };
 }
 
+// Проверка, есть ли паразит на координатах растения
+function hasParasiteAtPosition(allItems, targetToken, dpi) {
+    const tolerance = dpi * 0.35; // Небольшой допуск (0.35 клетки) на случай микросдвига
+
+    return allItems.some((item) => {
+        if (item.id === targetToken.id || !item.name) return false;
+        if (!item.name.toLowerCase().includes("parasite")) return false;
+
+        const dx = item.position.x - targetToken.position.x;
+        const dy = item.position.y - targetToken.position.y;
+        return Math.hypot(dx, dy) <= tolerance;
+    });
+}
+
+// Шанс 8% призвать токен паразита поверх растения
+async function trySpawnParasite(position, dpi, alreadyHasParasite) {
+    if (alreadyHasParasite) return; // Не создаем второго паразита поверх уже сидящего
+
+    if (Math.random() < 0.08) {
+        const parasiteWidth = 224;
+        const parasiteHeight = 224;
+
+        const parasiteToken = buildImage(
+            {
+                width: parasiteWidth,
+                height: parasiteHeight,
+                url: new URL("media/parasite.png", window.location.href).href,
+                mime: "image/png",
+            },
+            {
+                dpi: dpi,
+                offset: { x: parasiteWidth / 2, y: parasiteHeight / 2 }
+            }
+        )
+        .position(position)
+        .scale({ x: dpi / parasiteWidth, y: dpi / parasiteHeight })
+        .layer("ATTACHMENT") // Поверх слоя PROP, на котором лежит вазон
+        .name("parasite")
+        .build();
+
+        await OBR.scene.items.addItems([parasiteToken]);
+        console.log("Сработал шанс 8%: над растением появился паразит (parasite)!");
+    }
+}
+
 // Вспомогательная функция проверки роста и гниения (d20)
-async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growConfig) {
+async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growConfig, hasParasite) {
     const tokenText = initialToken.description || "";
     const variables = parseTokenStats(tokenText);
 
     const st = variables.st !== undefined ? variables.st : 0;
     const com = variables.com !== undefined ? variables.com : 0;
     const mod = variables.mod !== undefined ? variables.mod : 0;
+
+    // Если на растении есть паразит, в броске вместо mod используется mod_par = 0
+    const mod_par = 0;
+    const activeMod = hasParasite ? mod_par : mod;
 
     // Бросаем st виртуальных кубиков d20 по отдельности
     const rolls = [];
@@ -55,13 +104,13 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
         rawTotal += roll;
     }
 
-    const finalVal = rawTotal + mod;
+    const finalVal = rawTotal + activeMod;
 
     // Проверяем, выпала ли 1 хотя бы на одном d20
     const isNaturalOne = rolls.includes(1);
 
     console.log(
-        `Попытка роста (${growConfig.label}). Броски d20: [${rolls.join(", ")}] + mod(${mod}) = ${finalVal}. Нужно больше ${com}`
+        `Попытка роста (${growConfig.label}). Паразит: ${hasParasite ? "ДА (используется mod_par=0)" : "НЕТ"}. Броски d20: [${rolls.join(", ")}] + mod(${activeMod}) = ${finalVal}. Нужно больше ${com}`
     );
 
     // 1. ПРИОРИТЕТНАЯ ПРОВЕРКА: Гниение при выпадении 1 (даже если finalVal > com)
@@ -90,7 +139,7 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
         await OBR.scene.items.deleteItems([initialToken.id]);
         await OBR.scene.items.addItems([rottenPlant]);
         console.log(`Критическая неудача (выпала 1 на d20)! ${growConfig.label} сгнило -> rotten_plant`);
-        return;
+        return "rotted";
     }
 
     // 2. ПРОВЕРКА РОСТА
@@ -117,16 +166,18 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
         await OBR.scene.items.deleteItems([initialToken.id]);
         await OBR.scene.items.addItems([grownPlant]);
         console.log(`Успех! Росток превратился в ${growConfig.name}`);
+        return "grown";
     } 
-    // 3. ОБЫЧНАЯ НЕУДАЧА (прибавляем +4 к mod)
+    // 3. ОБЫЧНАЯ НЕУДАЧА (прибавляем +4 к mod в description)
     else {
-        const newMod = mod + 4;
+        const newMod = mod + 5;
         await OBR.scene.items.updateItems([initialToken.id], (items) => {
             for (let item of items) {
                 item.description = `st=${st} com=${com} mod=${newMod}`;
             }
         });
         console.log(`Неудача. ${growConfig.label} не хватило очков. Новый mod=${newMod}`);
+        return "failed";
     }
 }
 
@@ -344,7 +395,7 @@ OBR.onReady(() => {
     });
 
     // ===================================================================
-    // 2. МЕНЮ GROW (Садоводство: Бамбук и Алоэ)
+    // 2. МЕНЮ GROW (Садоводство: Бамбук, Алоэ и Паразиты)
     // ===================================================================
     OBR.contextMenu.create({
         id: "tartar-props-grow-menu",
@@ -362,7 +413,12 @@ OBR.onReady(() => {
             if (!initialToken || !initialToken.name) return;
 
             const initialName = initialToken.name.toLowerCase();
+            const validPlants = ["bamboo", "bamboo_young", "aloe", "aloe_young"];
+            if (!validPlants.includes(initialName)) return;
+
+            const allItems = await OBR.scene.items.getItems();
             const dpi = await OBR.scene.grid.getDpi();
+            const hasParasite = hasParasiteAtPosition(allItems, initialToken, dpi);
 
             const texWidth = 224;
             const texHeight = 224;
@@ -385,21 +441,27 @@ OBR.onReady(() => {
                 .scale({ x: dpi / texWidth, y: dpi / texHeight })
                 .layer("PROP")
                 .name("bamboo_young")
-                .description("st=3 com=30 mod=0")
+                .description("st=1 com=35 mod=0")
                 .build();
 
                 await OBR.scene.items.deleteItems([initialToken.id]);
                 await OBR.scene.items.addItems([bambooYoung]);
                 console.log("Посажен росток: bamboo_young");
+
+                await trySpawnParasite(initialToken.position, dpi, hasParasite);
                 return;
             }
 
             if (initialName === "bamboo_young") {
-                await processPlantGrowth(initialToken, dpi, texWidth, texHeight, {
+                const result = await processPlantGrowth(initialToken, dpi, texWidth, texHeight, {
                     label: "Бамбук",
                     name: "bamboo_grow",
                     image: "media/bamboo_grow.png"
-                });
+                }, hasParasite);
+
+                if (result !== "rotted") {
+                    await trySpawnParasite(initialToken.position, dpi, hasParasite);
+                }
                 return;
             }
 
@@ -421,21 +483,27 @@ OBR.onReady(() => {
                 .scale({ x: dpi / texWidth, y: dpi / texHeight })
                 .layer("PROP")
                 .name("aloe_young")
-                .description("st=3 com=30 mod=0")
+                .description("st=1 com=15 mod=0")
                 .build();
 
                 await OBR.scene.items.deleteItems([initialToken.id]);
                 await OBR.scene.items.addItems([aloeYoung]);
                 console.log("Посажен росток: aloe_young");
+
+                await trySpawnParasite(initialToken.position, dpi, hasParasite);
                 return;
             }
 
             if (initialName === "aloe_young") {
-                await processPlantGrowth(initialToken, dpi, texWidth, texHeight, {
+                const result = await processPlantGrowth(initialToken, dpi, texWidth, texHeight, {
                     label: "Алоэ",
                     name: "aloe_grow",
                     image: "media/aloe_grow.png"
-                });
+                }, hasParasite);
+
+                if (result !== "rotted") {
+                    await trySpawnParasite(initialToken.position, dpi, hasParasite);
+                }
                 return;
             }
         }
@@ -448,12 +516,12 @@ OBR.onReady(() => {
         "bamboo_shoot": {
             name: "bamboo_young",
             image: "media/bamboo_young.png",
-            description: "st=3 com=30 mod=0"
+            description: "st=1 com=35 mod=0"
         },
         "aloe_seeds": {
             name: "aloe_young",
             image: "media/aloe_young.png",
-            description: "st=3 com=30 mod=0"
+            description: "st=1 com=15 mod=0"
         }
     };
 
