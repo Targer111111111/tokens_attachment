@@ -2,6 +2,51 @@ import OBR, { buildImage } from "https://esm.sh/@owlbear-rodeo/sdk";
 
 const BUBBLES_METADATA_ID = "com.owlbear-rodeo-bubbles-extension/metadata";
 
+// Исключённые токены-оверлеи (не двигаются и не мешают другим иконкам)
+const EXCLUDED_STACK_ATTACHMENTS = [
+    "in_shadow_token",
+    "charming_token",
+    "sleepy_effect_token",
+    "stress_effect_token"
+];
+
+// Все иконки эффектов, которые должны автоматически сдвигаться при наложении
+const STACKABLE_EFFECT_ATTACHMENTS = [
+    "aim_effect_icon_high",
+    "arrmor_icon_high",
+    "armor_icon_high",
+    "bleeding_effect_icon_high",
+    "blindness_effect_icon_high",
+    "burn_effect_icon_high",
+    "charming_effect_icon_high",
+    "dexterity_effect_icon_high",
+    "electrified_effect_icon_high",
+    "in_shadow_effect_icon_high",
+    "poisoned_icon",
+    "pressur_effect_icon_high",
+    "pressure_effect_icon_high",
+    "prone_effect_icon_high",
+    "provocation_effect_icon_high",
+    "regen_icon_high",
+    "sleepy_effect_icon_high",
+    "stress_effect_icon_high",
+    "stupefaction_effect_icon_hight",
+    "stupefaction_effect_icon_high",
+    "vulnerability_effect_icon_high"
+];
+
+// Проверяет, участвует ли аттачмент в автосдвиге
+function isStackableEffectAttachment(item) {
+    if (!item || item.type !== "IMAGE" || !item.name) return false;
+    const name = item.name.toLowerCase();
+
+    if (EXCLUDED_STACK_ATTACHMENTS.some((ex) => name.includes(ex))) {
+        return false;
+    }
+
+    return STACKABLE_EFFECT_ATTACHMENTS.some((allowed) => name.includes(allowed));
+}
+
 // Функция для расшифровки скрытых характеристик из поля Description
 function parseTokenStats(textString) {
     const stats = {};
@@ -17,6 +62,23 @@ function parseTokenStats(textString) {
     }
     
     return stats;
+}
+
+// Чтение сохраненной защиты из поля Description (поддерживает "ac=15" и просто "15")
+function parseSavedAc(description) {
+    if (!description) return null;
+
+    const stats = parseTokenStats(description);
+    if (stats.ac !== undefined && !Number.isNaN(stats.ac)) {
+        return stats.ac;
+    }
+
+    const trimmed = description.trim();
+    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+        return parseFloat(trimmed);
+    }
+
+    return null;
 }
 
 // Вспомогательная функция подсчета урона
@@ -40,10 +102,9 @@ function calculateDamage(variables) {
 
 // Чтение параметра защиты (AC) из метаданных Stat Bubbles for D&D
 function getArmorClassInfo(item) {
-    const meta = item.metadata?.[BUBBLES_METADATA_ID];
+    const meta = item?.metadata?.[BUBBLES_METADATA_ID];
     if (!meta) return null;
 
-    // В Stat Bubbles for D&D ключ называется "armor class", остальные — на случай обновлений
     const possibleKeys = ["armor class", "armorClass", "ac", "armor"];
     for (const key of possibleKeys) {
         if (meta[key] !== undefined && meta[key] !== null && meta[key] !== "") {
@@ -136,11 +197,9 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
     const com = variables.com !== undefined ? variables.com : 0;
     const mod = variables.mod !== undefined ? variables.mod : 0;
 
-    // Если на растении есть паразит, в броске вместо mod используется mod_par = 0
     const mod_par = 0;
     const activeMod = hasParasite ? mod_par : mod;
 
-    // Бросаем st виртуальных кубиков d20 по отдельности
     const rolls = [];
     let rawTotal = 0;
 
@@ -151,15 +210,12 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
     }
 
     const finalVal = rawTotal + activeMod;
-
-    // Проверяем, выпала ли 1 хотя бы на одном d20
     const isNaturalOne = rolls.includes(1);
 
     console.log(
         `Попытка роста (${growConfig.label}). Паразит: ${hasParasite ? "ДА (используется mod_par=0)" : "НЕТ"}. Броски d20: [${rolls.join(", ")}] + mod(${activeMod}) = ${finalVal}. Нужно не меньше ${com}`
     );
 
-    // 1. ПРИОРИТЕТНАЯ ПРОВЕРКА: Гниение при выпадении 1 (даже если finalVal >= com)
     if (isNaturalOne) {
         const rottenWidth = 224;
         const rottenHeight = 224;
@@ -188,7 +244,6 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
         return "rotted";
     }
 
-    // 2. ПРОВЕРКА РОСТА (успех, если выпало больше или равно com)
     if (finalVal >= com) {
         const grownPlant = buildImage(
             {
@@ -213,9 +268,7 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
         await OBR.scene.items.addItems([grownPlant]);
         console.log(`Успех! Росток превратился в ${growConfig.name}`);
         return "grown";
-    } 
-    // 3. ОБЫЧНАЯ НЕУДАЧА (прибавляем +6 к mod в description)
-    else {
+    } else {
         const newMod = mod + 6;
         await OBR.scene.items.updateItems([initialToken.id], (items) => {
             for (let item of items) {
@@ -227,9 +280,70 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
     }
 }
 
-OBR.onReady(() => {
+OBR.onReady(async () => {
+    // Трекер активных аттачментов уязвимости: vulnId -> { targetId, originalAc, acKey, wasReduced }
+    const activeVulnerabilities = new Map();
+
+    // Трекеры автосдвига аттачментов эффектов
+    const knownAttachmentParents = new Map(); // itemId -> attachedTo
+    const attachmentTimestamps = new Map();   // itemId -> время привязки (мс)
+    const stackWatchUntil = new Map();        // itemId -> до какого времени проверять (мс)
+
+    // Синхронизация состояния сцены при загрузке или смене карты
+    async function syncSceneState() {
+        activeVulnerabilities.clear();
+        knownAttachmentParents.clear();
+        attachmentTimestamps.clear();
+        stackWatchUntil.clear();
+
+        const items = await OBR.scene.items.getItems();
+        const itemsById = new Map(items.map((item) => [item.id, item]));
+
+        for (const item of items) {
+            if (item.type !== "IMAGE" || !item.name) continue;
+
+            // Запоминаем уже привязанные иконки эффектов (чтобы не двигались при загрузке)
+            if (isStackableEffectAttachment(item)) {
+                knownAttachmentParents.set(item.id, item.attachedTo || null);
+                if (item.attachedTo) {
+                    attachmentTimestamps.set(item.id, 0);
+                }
+            }
+
+            // Запоминаем уже висящие уязвимости
+            if (item.attachedTo && item.name.toLowerCase().includes("vulnerability_effect_icon_high")) {
+                const savedAc = parseSavedAc(item.description);
+                const target = itemsById.get(item.attachedTo);
+                const acInfo = getArmorClassInfo(target);
+
+                if (savedAc !== null && target && acInfo) {
+                    activeVulnerabilities.set(item.id, {
+                        targetId: target.id,
+                        originalAc: savedAc,
+                        acKey: acInfo.key,
+                        wasReduced: savedAc > 1
+                    });
+                }
+            }
+        }
+    }
+
+    if (await OBR.scene.isReady()) {
+        await syncSceneState();
+    }
+    OBR.scene.onReadyChange(async (isReady) => {
+        if (isReady) {
+            await syncSceneState();
+        } else {
+            activeVulnerabilities.clear();
+            knownAttachmentParents.clear();
+            attachmentTimestamps.clear();
+            stackWatchUntil.clear();
+        }
+    });
+
     // ===================================================================
-    // 1. МЕНЮ INTERACT (Бомбы и Катушки Теслы)
+    // 1. МЕНЮ INTERACT (Бомбы, Катушки Теслы, Уязвимость, Кровотечение)
     // ===================================================================
     OBR.contextMenu.create({
         id: "tartar-props-boom-menu",
@@ -249,10 +363,76 @@ OBR.onReady(() => {
             const initialName = initialToken.name.toLowerCase();
             const isBomb = initialName.includes("explosion_element_icon");
             const isTesla = initialName.includes("tesla_element_icon_on");
+            const isVulnerability = initialName.includes("vulnerability_effect_icon_high");
+            const isBleeding = initialName.includes("bleeding_effect_icon_high");
 
-            if (!isBomb && !isTesla) return;
+            if (!isBomb && !isTesla && !isVulnerability && !isBleeding) return;
 
             const allItems = await OBR.scene.items.getItems();
+
+            // --- ЛОГИКА СНЯТИЯ УЯЗВИМОСТИ ЧЕРЕЗ INTERACT ---
+            if (isVulnerability) {
+                const savedAc = parseSavedAc(initialToken.description);
+                const parentToken = initialToken.attachedTo
+                    ? allItems.find((item) => item.id === initialToken.attachedTo)
+                    : null;
+
+                activeVulnerabilities.delete(initialToken.id);
+
+                if (parentToken && savedAc !== null) {
+                    const acInfo = getArmorClassInfo(parentToken);
+                    if (acInfo) {
+                        await OBR.scene.items.updateItems([parentToken.id], (tokensToUpdate) => {
+                            for (const t of tokensToUpdate) {
+                                if (t.metadata?.[BUBBLES_METADATA_ID]) {
+                                    t.metadata[BUBBLES_METADATA_ID][acInfo.key] = savedAc;
+                                }
+                            }
+                        });
+                        console.log(
+                            `Уязвимость снята через Interact: защита ${parentToken.name || "Без имени"} возвращена к ${savedAc}`
+                        );
+                    }
+                }
+
+                await OBR.scene.items.deleteItems([initialToken.id]);
+                return;
+            }
+
+            // --- ЛОГИКА КРОВОТЕЧЕНИЯ ЧЕРЕЗ INTERACT ---
+            if (isBleeding) {
+                if (!initialToken.attachedTo) {
+                    console.log("Кровотечение ни к какому токену не привязано.");
+                    return;
+                }
+
+                const parentToken = allItems.find((item) => item.id === initialToken.attachedTo);
+                const parentMeta = parentToken?.metadata?.[BUBBLES_METADATA_ID];
+
+                if (!parentToken || !parentMeta || parentMeta.health === undefined) {
+                    console.log("У родительского токена нет параметра здоровья (Stat Bubbles).");
+                    return;
+                }
+
+                const bleedDamage = Math.floor(Math.random() * 4) + 1;
+
+                await OBR.scene.items.updateItems([parentToken.id], (tokensToUpdate) => {
+                    for (const t of tokensToUpdate) {
+                        let currentHp = Number(t.metadata[BUBBLES_METADATA_ID].health);
+                        if (!Number.isNaN(currentHp)) {
+                            currentHp = Math.max(0, currentHp - bleedDamage);
+                            t.metadata[BUBBLES_METADATA_ID].health = currentHp;
+                        }
+                    }
+                });
+
+                await OBR.scene.items.deleteItems([initialToken.id]);
+                console.log(
+                    `Кровотечение нанесло ${bleedDamage} урона токену ${parentToken.name || "Без имени"} и исчезло.`
+                );
+                return;
+            }
+
             const dpi = await OBR.scene.grid.getDpi();
             const defaultRadius = dpi * 2.5; 
 
@@ -467,7 +647,7 @@ OBR.onReady(() => {
             const allItems = await OBR.scene.items.getItems();
             const dpi = await OBR.scene.grid.getDpi();
 
-            // --- ЧЕРНАЯ ПЛЕСЕНЬ (заражает соседние young-растения) ---
+            // --- ЧЕРНАЯ ПЛЕСЕНЬ ---
             if (isBlackMold) {
                 const neighborRadius = dpi * 1.5;
                 const itemsToDelete = [];
@@ -499,7 +679,7 @@ OBR.onReady(() => {
                 return;
             }
 
-            // --- КРОВАВЫЙ ТЕРНОВНИК (d20 > 10 -> копия на случайной свободной соседней клетке) ---
+            // --- КРОВАВЫЙ ТЕРНОВНИК ---
             if (isBloodThorn) {
                 const roll = Math.floor(Math.random() * 20) + 1;
                 console.log(`Кровавый терновник: бросок d20 = ${roll} (нужно больше 10)`);
@@ -563,7 +743,6 @@ OBR.onReady(() => {
             const texWidth = 224;
             const texHeight = 224;
 
-            // --- БАМБУК ---
             if (initialName === "bamboo") {
                 const bambooYoung = buildImage(
                     {
@@ -605,7 +784,6 @@ OBR.onReady(() => {
                 return;
             }
 
-            // --- АЛОЭ ---
             if (initialName === "aloe") {
                 const aloeYoung = buildImage(
                     {
@@ -809,7 +987,6 @@ OBR.onReady(() => {
 
         if (burnTokens.length === 0 || armoredTargets.length === 0) return;
 
-        // Срабатывает только у GM, чтобы в комнате с несколькими игроками защита не снялась дважды
         const role = await OBR.player.getRole();
         if (role !== "GM") return;
 
@@ -821,12 +998,11 @@ OBR.onReady(() => {
             }
 
             const burnsToDelete = [];
-            const targetReductions = new Map(); // targetId -> { key, amount }
+            const targetReductions = new Map();
 
             for (const burn of burnTokens) {
                 const burnBounds = await OBR.scene.items.getItemBounds([burn.id]);
 
-                // Небольшой внутренний отступ (10%), чтобы токены на соседних клетках не срабатывали случайно
                 const marginX = burnBounds.width * 0.1;
                 const marginY = burnBounds.height * 0.1;
 
@@ -858,7 +1034,7 @@ OBR.onReady(() => {
                         console.log(
                             `Эффект ${burn.name} снизил защиту (${target.acKey}) у ${target.item.name || "Без имени"} на 1!`
                         );
-                        break; // Один токен эффекта расходуется на одну цель
+                        break;
                     }
                 }
             }
@@ -886,5 +1062,324 @@ OBR.onReady(() => {
         } finally {
             isProcessingBurn = false;
         }
+    });
+
+    // ===================================================================
+    // 5. АТТАЧМЕНТ УЯЗВИМОСТИ (vulnerability_effect_icon_high)
+    // ===================================================================
+    let isProcessingVulnerability = false;
+    let pendingVulnerabilityItems = null;
+
+    async function handleVulnerabilityChange(items) {
+        if (!items) return;
+        if (isProcessingVulnerability) {
+            pendingVulnerabilityItems = items;
+            return;
+        }
+
+        const role = await OBR.player.getRole();
+        if (role !== "GM") return;
+
+        isProcessingVulnerability = true;
+        try {
+            const itemsById = new Map(items.map((item) => [item.id, item]));
+            const targetAcUpdates = new Map();
+            const vulnDescUpdates = new Map();
+
+            for (const [vulnId, record] of Array.from(activeVulnerabilities.entries())) {
+                const currentVuln = itemsById.get(vulnId);
+                const wasDeleted = !currentVuln;
+                const wasDetachedOrMoved = currentVuln && currentVuln.attachedTo !== record.targetId;
+
+                if (wasDeleted || wasDetachedOrMoved) {
+                    activeVulnerabilities.delete(vulnId);
+
+                    const oldTarget = itemsById.get(record.targetId);
+                    if (oldTarget && record.wasReduced) {
+                        targetAcUpdates.set(record.targetId, {
+                            key: record.acKey,
+                            value: record.originalAc
+                        });
+                        console.log(
+                            `Уязвимость удалена/отвязана: защита ${oldTarget.name || "Без имени"} восстановлена до ${record.originalAc}`
+                        );
+                    }
+
+                    if (currentVuln && !currentVuln.attachedTo && currentVuln.description) {
+                        vulnDescUpdates.set(vulnId, "");
+                    }
+                }
+            }
+
+            for (const item of items) {
+                if (item.type !== "IMAGE" || !item.name || !item.attachedTo) continue;
+                if (!item.name.toLowerCase().includes("vulnerability_effect_icon_high")) continue;
+                if (activeVulnerabilities.has(item.id)) continue;
+
+                const target = itemsById.get(item.attachedTo);
+                if (!target) continue;
+
+                const acInfo = getArmorClassInfo(target);
+                if (!acInfo) continue;
+
+                const alreadySavedAc = parseSavedAc(item.description);
+                if (alreadySavedAc !== null && !vulnDescUpdates.has(item.id)) {
+                    activeVulnerabilities.set(item.id, {
+                        targetId: target.id,
+                        originalAc: alreadySavedAc,
+                        acKey: acInfo.key,
+                        wasReduced: alreadySavedAc > 1
+                    });
+                    continue;
+                }
+
+                const originalAc = acInfo.value;
+                const shouldReduce = originalAc > 1;
+                const reducedAc = shouldReduce ? Math.ceil(originalAc / 2) : originalAc;
+
+                activeVulnerabilities.set(item.id, {
+                    targetId: target.id,
+                    originalAc: originalAc,
+                    acKey: acInfo.key,
+                    wasReduced: shouldReduce
+                });
+
+                vulnDescUpdates.set(item.id, `ac=${originalAc}`);
+
+                if (shouldReduce) {
+                    targetAcUpdates.set(target.id, {
+                        key: acInfo.key,
+                        value: reducedAc
+                    });
+                    console.log(
+                        `Уязвимость наложена на ${target.name || "Без имени"}: защита ${originalAc} -> ${reducedAc}`
+                    );
+                } else {
+                    console.log(
+                        `Уязвимость наложена на ${target.name || "Без имени"}: защита ${originalAc} (не больше 1, без изменений)`
+                    );
+                }
+            }
+
+            if (targetAcUpdates.size > 0) {
+                await OBR.scene.items.updateItems(Array.from(targetAcUpdates.keys()), (tokensToUpdate) => {
+                    for (const t of tokensToUpdate) {
+                        const update = targetAcUpdates.get(t.id);
+                        if (update && t.metadata?.[BUBBLES_METADATA_ID]) {
+                            t.metadata[BUBBLES_METADATA_ID][update.key] = update.value;
+                        }
+                    }
+                });
+            }
+
+            if (vulnDescUpdates.size > 0) {
+                await OBR.scene.items.updateItems(Array.from(vulnDescUpdates.keys()), (tokensToUpdate) => {
+                    for (const t of tokensToUpdate) {
+                        const newDesc = vulnDescUpdates.get(t.id);
+                        if (newDesc !== undefined) {
+                            t.description = newDesc;
+                        }
+                    }
+                });
+            }
+        } catch (err) {
+            console.error("Ошибка обработки vulnerability_effect_icon_high:", err);
+        } finally {
+            isProcessingVulnerability = false;
+            if (pendingVulnerabilityItems) {
+                const nextItems = pendingVulnerabilityItems;
+                pendingVulnerabilityItems = null;
+                handleVulnerabilityChange(nextItems);
+            }
+        }
+    }
+
+    OBR.scene.items.onChange((items) => {
+        handleVulnerabilityChange(items);
+    });
+
+    // ===================================================================
+    // 6. АВТОСДВИГ АТТАЧМЕНТОВ ЭФФЕКТОВ ПРИ НАЛОЖЕНИИ (окно 1.5 сек)
+    // ===================================================================
+    const STACK_WATCH_DURATION_MS = 1500; // 1.5 секунды после привязки
+    const STACK_SHIFT_CELLS = 0.5;        // Шаг сдвига вверх: полклетки
+    const STACK_OVERLAP_CELLS = 0.45;     // Порог наложения центров (чуть меньше шага)
+
+    let isProcessingStacking = false;
+    let pendingStackItems = null;
+
+    async function handleAttachmentStacking(items) {
+        if (!items) return;
+        if (isProcessingStacking) {
+            pendingStackItems = items;
+            return;
+        }
+
+        const role = await OBR.player.getRole();
+        if (role !== "GM") return;
+
+        isProcessingStacking = true;
+        try {
+            const now = Date.now();
+            const currentIds = new Set(items.map((item) => item.id));
+
+            // Чистим трекеры от удалённых со сцены аттачментов
+            for (const trackedId of Array.from(knownAttachmentParents.keys())) {
+                if (!currentIds.has(trackedId)) {
+                    knownAttachmentParents.delete(trackedId);
+                    attachmentTimestamps.delete(trackedId);
+                    stackWatchUntil.delete(trackedId);
+                }
+            }
+
+            // Группируем все участвующие иконки эффектов по их родительскому токену
+            const byParent = new Map();
+            let newlyAttachedFound = false;
+
+            for (const item of items) {
+                if (!isStackableEffectAttachment(item)) continue;
+
+                const currentParent = item.attachedTo || null;
+                const previousParent = knownAttachmentParents.get(item.id) || null;
+
+                // Если иконка только что привязалась (или перепривязалась к другому токену)
+                if (currentParent && currentParent !== previousParent) {
+                    knownAttachmentParents.set(item.id, currentParent);
+                    attachmentTimestamps.set(item.id, now);
+                    stackWatchUntil.set(item.id, now + STACK_WATCH_DURATION_MS);
+                    newlyAttachedFound = true;
+                } else if (!currentParent) {
+                    knownAttachmentParents.set(item.id, null);
+                    attachmentTimestamps.delete(item.id);
+                    stackWatchUntil.delete(item.id);
+                }
+
+                if (currentParent) {
+                    if (!byParent.has(currentParent)) {
+                        byParent.set(currentParent, []);
+                    }
+                    byParent.get(currentParent).push(item);
+                }
+            }
+
+            // Удаляем просроченные окна отслеживания
+            const activeWatchedIds = new Set();
+            for (const [id, deadline] of Array.from(stackWatchUntil.entries())) {
+                if (now > deadline) {
+                    stackWatchUntil.delete(id);
+                } else {
+                    activeWatchedIds.add(id);
+                }
+            }
+
+            if (activeWatchedIds.size === 0) return;
+
+            const dpi = await OBR.scene.grid.getDpi();
+            const stepY = dpi * STACK_SHIFT_CELLS;
+            const overlapThreshold = dpi * STACK_OVERLAP_CELLS;
+            const maxShiftSteps = 12;
+
+            const positionShifts = new Map(); // itemId -> deltaY (отрицательный = вверх)
+
+            for (const [, siblings] of byParent.entries()) {
+                if (siblings.length < 2) continue;
+
+                // Проверяем только тех родителей, у которых есть аттачменты в окне 1.5 сек
+                const watchedInGroup = siblings.filter((s) => activeWatchedIds.has(s.id));
+                if (watchedInGroup.length === 0) continue;
+
+                // Получаем точные визуальные центры всех значков на этом токене
+                const centers = new Map();
+                for (const s of siblings) {
+                    const bounds = await OBR.scene.items.getItemBounds([s.id]);
+                    centers.set(s.id, { x: bounds.center.x, y: bounds.center.y });
+                }
+
+                // Сортируем от более старых к более новым
+                watchedInGroup.sort((a, b) => {
+                    const timeA = attachmentTimestamps.get(a.id) ?? 0;
+                    const timeB = attachmentTimestamps.get(b.id) ?? 0;
+                    if (timeA !== timeB) return timeA - timeB;
+                    return a.id.localeCompare(b.id);
+                });
+
+                for (const item of watchedInGroup) {
+                    const myTime = attachmentTimestamps.get(item.id) ?? now;
+                    const myCenter = centers.get(item.id);
+                    let candidateY = myCenter.y;
+                    let stepsMoved = 0;
+
+                    // Сравниваем только с более ранними значками, чтобы старые не уезжали вверх
+                    const olderSiblings = siblings.filter((other) => {
+                        if (other.id === item.id) return false;
+                        const otherTime = attachmentTimestamps.get(other.id) ?? 0;
+                        if (otherTime < myTime) return true;
+                        if (otherTime === myTime && other.id < item.id) return true;
+                        return false;
+                    });
+
+                    while (stepsMoved < maxShiftSteps) {
+                        const overlaps = olderSiblings.some((other) => {
+                            const otherCenter = centers.get(other.id);
+                            return (
+                                Math.abs(myCenter.x - otherCenter.x) < overlapThreshold &&
+                                Math.abs(candidateY - otherCenter.y) < overlapThreshold
+                            );
+                        });
+
+                        if (!overlaps) break;
+
+                        candidateY -= stepY; // Поднимаем на полклетки вверх
+                        stepsMoved += 1;
+                    }
+
+                    if (stepsMoved > 0) {
+                        const deltaY = -(stepsMoved * stepY);
+                        positionShifts.set(item.id, deltaY);
+                        centers.set(item.id, { x: myCenter.x, y: candidateY });
+                        console.log(
+                            `Автосдвиг: ${item.name} поднят вверх на ${stepsMoved * STACK_SHIFT_CELLS} кл.`
+                        );
+                    }
+                }
+            }
+
+            if (positionShifts.size > 0) {
+                await OBR.scene.items.updateItems(Array.from(positionShifts.keys()), (tokensToUpdate) => {
+                    for (const t of tokensToUpdate) {
+                        const deltaY = positionShifts.get(t.id);
+                        if (deltaY) {
+                            t.position = {
+                                x: t.position.x,
+                                y: t.position.y + deltaY
+                            };
+                        }
+                    }
+                });
+            }
+
+            // Повторная проверка через 350 мс на случай, если токен дозавершил позиционирование
+            if (newlyAttachedFound) {
+                setTimeout(async () => {
+                    if (stackWatchUntil.size > 0 && await OBR.scene.isReady()) {
+                        const freshItems = await OBR.scene.items.getItems();
+                        handleAttachmentStacking(freshItems);
+                    }
+                }, 350);
+            }
+        } catch (err) {
+            console.error("Ошибка автосдвига аттачментов:", err);
+        } finally {
+            isProcessingStacking = false;
+            if (pendingStackItems) {
+                const nextItems = pendingStackItems;
+                pendingStackItems = null;
+                handleAttachmentStacking(nextItems);
+            }
+        }
+    }
+
+    OBR.scene.items.onChange((items) => {
+        handleAttachmentStacking(items);
     });
 });
