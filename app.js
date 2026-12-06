@@ -1,5 +1,7 @@
 import OBR, { buildImage } from "https://esm.sh/@owlbear-rodeo/sdk";
 
+const BUBBLES_METADATA_ID = "com.owlbear-rodeo-bubbles-extension/metadata";
+
 // Функция для расшифровки скрытых характеристик из поля Description
 function parseTokenStats(textString) {
     const stats = {};
@@ -36,9 +38,53 @@ function calculateDamage(variables) {
     return { currentDamage, minDamage, maxDamage, amount, dice, mod };
 }
 
+// Чтение параметра защиты (AC) из метаданных Stat Bubbles for D&D
+function getArmorClassInfo(item) {
+    const meta = item.metadata?.[BUBBLES_METADATA_ID];
+    if (!meta) return null;
+
+    // В Stat Bubbles for D&D ключ называется "armor class", остальные — на случай обновлений
+    const possibleKeys = ["armor class", "armorClass", "ac", "armor"];
+    for (const key of possibleKeys) {
+        if (meta[key] !== undefined && meta[key] !== null && meta[key] !== "") {
+            const numValue = Number(meta[key]);
+            if (!Number.isNaN(numValue)) {
+                return { key, value: numValue };
+            }
+        }
+    }
+
+    return null;
+}
+
+// Вспомогательная функция для создания точной копии токена на указанных координатах
+function createTokenCopy(sourceToken, position) {
+    return buildImage(
+        {
+            width: sourceToken.image.width,
+            height: sourceToken.image.height,
+            url: sourceToken.image.url,
+            mime: sourceToken.image.mime,
+        },
+        {
+            dpi: sourceToken.grid.dpi,
+            offset: {
+                x: sourceToken.grid.offset.x,
+                y: sourceToken.grid.offset.y
+            }
+        }
+    )
+    .position(position)
+    .scale({ x: sourceToken.scale.x, y: sourceToken.scale.y })
+    .layer(sourceToken.layer || "PROP")
+    .name(sourceToken.name)
+    .description(sourceToken.description || "")
+    .build();
+}
+
 // Проверка, есть ли паразит на координатах растения
 function hasParasiteAtPosition(allItems, targetToken, dpi) {
-    const tolerance = dpi * 0.35; // Небольшой допуск (0.35 клетки) на случай микросдвига
+    const tolerance = dpi * 0.35;
 
     return allItems.some((item) => {
         if (item.id === targetToken.id || !item.name) return false;
@@ -52,7 +98,7 @@ function hasParasiteAtPosition(allItems, targetToken, dpi) {
 
 // Шанс 8% призвать токен паразита поверх растения
 async function trySpawnParasite(position, dpi, alreadyHasParasite) {
-    if (alreadyHasParasite) return; // Не создаем второго паразита поверх уже сидящего
+    if (alreadyHasParasite) return;
 
     if (Math.random() < 0.08) {
         const parasiteWidth = 224;
@@ -72,7 +118,7 @@ async function trySpawnParasite(position, dpi, alreadyHasParasite) {
         )
         .position(position)
         .scale({ x: dpi / parasiteWidth, y: dpi / parasiteHeight })
-        .layer("ATTACHMENT") // Поверх слоя PROP, на котором лежит вазон
+        .layer("ATTACHMENT")
         .name("parasite")
         .build();
 
@@ -110,10 +156,10 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
     const isNaturalOne = rolls.includes(1);
 
     console.log(
-        `Попытка роста (${growConfig.label}). Паразит: ${hasParasite ? "ДА (используется mod_par=0)" : "НЕТ"}. Броски d20: [${rolls.join(", ")}] + mod(${activeMod}) = ${finalVal}. Нужно больше ${com}`
+        `Попытка роста (${growConfig.label}). Паразит: ${hasParasite ? "ДА (используется mod_par=0)" : "НЕТ"}. Броски d20: [${rolls.join(", ")}] + mod(${activeMod}) = ${finalVal}. Нужно не меньше ${com}`
     );
 
-    // 1. ПРИОРИТЕТНАЯ ПРОВЕРКА: Гниение при выпадении 1 (даже если finalVal > com)
+    // 1. ПРИОРИТЕТНАЯ ПРОВЕРКА: Гниение при выпадении 1 (даже если finalVal >= com)
     if (isNaturalOne) {
         const rottenWidth = 224;
         const rottenHeight = 224;
@@ -142,8 +188,8 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
         return "rotted";
     }
 
-    // 2. ПРОВЕРКА РОСТА
-    if (finalVal > com) {
+    // 2. ПРОВЕРКА РОСТА (успех, если выпало больше или равно com)
+    if (finalVal >= com) {
         const grownPlant = buildImage(
             {
                 width: texWidth,
@@ -168,7 +214,7 @@ async function processPlantGrowth(initialToken, dpi, texWidth, texHeight, growCo
         console.log(`Успех! Росток превратился в ${growConfig.name}`);
         return "grown";
     } 
-    // 3. ОБЫЧНАЯ НЕУДАЧА (прибавляем +4 к mod в description)
+    // 3. ОБЫЧНАЯ НЕУДАЧА (прибавляем +6 к mod в description)
     else {
         const newMod = mod + 6;
         await OBR.scene.items.updateItems([initialToken.id], (items) => {
@@ -209,7 +255,6 @@ OBR.onReady(() => {
             const allItems = await OBR.scene.items.getItems();
             const dpi = await OBR.scene.grid.getDpi();
             const defaultRadius = dpi * 2.5; 
-            const bubblesId = "com.owlbear-rodeo-bubbles-extension/metadata";
 
             // --- ЛОГИКА КАТУШКИ ТЕСЛЫ ---
             if (isTesla) {
@@ -290,7 +335,7 @@ OBR.onReady(() => {
 
                             teslaItemsToAdd.push(newTeslaToken);
                         }
-                        else if (item.metadata[bubblesId] !== undefined && item.metadata[bubblesId].health !== undefined) {
+                        else if (item.metadata[BUBBLES_METADATA_ID] !== undefined && item.metadata[BUBBLES_METADATA_ID].health !== undefined) {
                             targetsToDamage.push(item.id);
                         }
                     }
@@ -299,10 +344,10 @@ OBR.onReady(() => {
                 if (targetsToDamage.length > 0) {
                     await OBR.scene.items.updateItems(targetsToDamage, (tokensToUpdate) => {
                         for (let t of tokensToUpdate) {
-                            let currentHp = t.metadata[bubblesId].health;
+                            let currentHp = t.metadata[BUBBLES_METADATA_ID].health;
                             currentHp = currentHp - currentDamage;
                             if (currentHp < 0) currentHp = 0;
-                            t.metadata[bubblesId].health = currentHp;
+                            t.metadata[BUBBLES_METADATA_ID].health = currentHp;
                         }
                     });
                 }
@@ -375,13 +420,13 @@ OBR.onReady(() => {
                             itemsToDelete.add(item.id);
                         }
                         else {
-                            if (item.metadata[bubblesId] !== undefined && item.metadata[bubblesId].health !== undefined) {
+                            if (item.metadata[BUBBLES_METADATA_ID] !== undefined && item.metadata[BUBBLES_METADATA_ID].health !== undefined) {
                                 OBR.scene.items.updateItems([item.id], (tokensToUpdate) => {
                                     for (let t of tokensToUpdate) {
-                                        let currentHp = t.metadata[bubblesId].health;
+                                        let currentHp = t.metadata[BUBBLES_METADATA_ID].health;
                                         currentHp = currentHp - currentDamage;
                                         if (currentHp < 0) currentHp = 0; 
-                                        t.metadata[bubblesId].health = currentHp;
+                                        t.metadata[BUBBLES_METADATA_ID].health = currentHp;
                                     }
                                 });
                             }
@@ -395,7 +440,7 @@ OBR.onReady(() => {
     });
 
     // ===================================================================
-    // 2. МЕНЮ GROW (Садоводство: Бамбук, Алоэ и Паразиты)
+    // 2. МЕНЮ GROW (Садоводство: Бамбук, Алоэ, Плесень, Терновник)
     // ===================================================================
     OBR.contextMenu.create({
         id: "tartar-props-grow-menu",
@@ -413,13 +458,108 @@ OBR.onReady(() => {
             if (!initialToken || !initialToken.name) return;
 
             const initialName = initialToken.name.toLowerCase();
-            const validPlants = ["bamboo", "bamboo_young", "aloe", "aloe_young"];
-            if (!validPlants.includes(initialName)) return;
+            const isBlackMold = initialName.includes("black_mold") || initialName.includes("черная плесень");
+            const isBloodThorn = initialName.includes("blood_thorn") || initialName.includes("кровавый терновник");
+            const standardPlants = ["bamboo", "bamboo_young", "aloe", "aloe_young"];
+
+            if (!standardPlants.includes(initialName) && !isBlackMold && !isBloodThorn) return;
 
             const allItems = await OBR.scene.items.getItems();
             const dpi = await OBR.scene.grid.getDpi();
-            const hasParasite = hasParasiteAtPosition(allItems, initialToken, dpi);
 
+            // --- ЧЕРНАЯ ПЛЕСЕНЬ (заражает соседние young-растения) ---
+            if (isBlackMold) {
+                const neighborRadius = dpi * 1.5;
+                const itemsToDelete = [];
+                const copiesToAdd = [];
+
+                for (const item of allItems) {
+                    if (item.id === initialToken.id || item.type !== "IMAGE" || !item.name) continue;
+
+                    const itemName = item.name.toLowerCase();
+                    if (!itemName.includes("young")) continue;
+
+                    const dx = item.position.x - initialToken.position.x;
+                    const dy = item.position.y - initialToken.position.y;
+                    const distance = Math.hypot(dx, dy);
+
+                    if (distance <= neighborRadius) {
+                        itemsToDelete.push(item.id);
+                        copiesToAdd.push(createTokenCopy(initialToken, item.position));
+                    }
+                }
+
+                if (itemsToDelete.length > 0) {
+                    await OBR.scene.items.deleteItems(itemsToDelete);
+                    await OBR.scene.items.addItems(copiesToAdd);
+                    console.log(`Черная плесень заразила соседних ростков: ${copiesToAdd.length}`);
+                } else {
+                    console.log("Черная плесень: рядом нет молодых растений (young).");
+                }
+                return;
+            }
+
+            // --- КРОВАВЫЙ ТЕРНОВНИК (d20 > 10 -> копия на случайной свободной соседней клетке) ---
+            if (isBloodThorn) {
+                const roll = Math.floor(Math.random() * 20) + 1;
+                console.log(`Кровавый терновник: бросок d20 = ${roll} (нужно больше 10)`);
+
+                if (roll <= 10) {
+                    console.log("Кровавый терновник не разросся.");
+                    return;
+                }
+
+                const neighborOffsets = [
+                    { dx: -1, dy: -1 }, { dx: 0, dy: -1 }, { dx: 1, dy: -1 },
+                    { dx: -1, dy:  0 },                    { dx: 1, dy:  0 },
+                    { dx: -1, dy:  1 }, { dx: 0, dy:  1 }, { dx: 1, dy:  1 }
+                ];
+
+                const blockingLayers = ["PROP", "CHARACTER", "MOUNT"];
+                const nearbyBlockers = allItems.filter((item) => {
+                    if (item.id === initialToken.id) return false;
+                    if (!blockingLayers.includes(item.layer)) return false;
+
+                    const dist = Math.hypot(
+                        item.position.x - initialToken.position.x,
+                        item.position.y - initialToken.position.y
+                    );
+                    return dist <= dpi * 5;
+                });
+
+                const blockerBounds = [];
+                for (const item of nearbyBlockers) {
+                    blockerBounds.push(await OBR.scene.items.getItemBounds([item.id]));
+                }
+
+                const freeCells = [];
+                for (const { dx, dy } of neighborOffsets) {
+                    const cellX = initialToken.position.x + dx * dpi;
+                    const cellY = initialToken.position.y + dy * dpi;
+
+                    const isOccupied = blockerBounds.some((b) =>
+                        cellX > b.min.x && cellX < b.max.x &&
+                        cellY > b.min.y && cellY < b.max.y
+                    );
+
+                    if (!isOccupied) {
+                        freeCells.push({ x: cellX, y: cellY });
+                    }
+                }
+
+                if (freeCells.length > 0) {
+                    const randomCell = freeCells[Math.floor(Math.random() * freeCells.length)];
+                    const thornCopy = createTokenCopy(initialToken, randomCell);
+                    await OBR.scene.items.addItems([thornCopy]);
+                    console.log(`Кровавый терновник разросся! Свободных клеток было: ${freeCells.length}`);
+                } else {
+                    console.log("Кровавый терновник: вокруг нет свободных клеток.");
+                }
+                return;
+            }
+
+            // --- ОБЫЧНЫЕ РАСТЕНИЯ (Бамбук и Алоэ) ---
+            const hasParasite = hasParasiteAtPosition(allItems, initialToken, dpi);
             const texWidth = 224;
             const texHeight = 224;
 
@@ -441,7 +581,7 @@ OBR.onReady(() => {
                 .scale({ x: dpi / texWidth, y: dpi / texHeight })
                 .layer("PROP")
                 .name("bamboo_young")
-                .description("st=3 com=30 mod=0")
+                .description("st=3 com=35 mod=0")
                 .build();
 
                 await OBR.scene.items.deleteItems([initialToken.id]);
@@ -635,6 +775,116 @@ OBR.onReady(() => {
             console.error("Ошибка автопосадки семян:", err);
         } finally {
             isPlanting = false;
+        }
+    });
+
+    // ===================================================================
+    // 4. СНИЖЕНИЕ ЗАЩИТЫ ПРИ СОПРИКОСНОВЕНИИ (burn_effect_icon_high)
+    // ===================================================================
+    let isProcessingBurn = false;
+    const processedBurnIds = new Set();
+
+    OBR.scene.items.onChange(async (items) => {
+        if (isProcessingBurn || !items || items.length === 0) return;
+
+        const burnTokens = [];
+        const armoredTargets = [];
+
+        for (const item of items) {
+            if (item.type !== "IMAGE") continue;
+
+            const itemName = item.name ? item.name.toLowerCase() : "";
+            if (itemName.includes("burn_effect_icon_high")) {
+                if (!processedBurnIds.has(item.id)) {
+                    burnTokens.push(item);
+                }
+                continue;
+            }
+
+            const acInfo = getArmorClassInfo(item);
+            if (acInfo && acInfo.value > 0) {
+                armoredTargets.push({ item, acKey: acInfo.key, remainingAc: acInfo.value });
+            }
+        }
+
+        if (burnTokens.length === 0 || armoredTargets.length === 0) return;
+
+        // Срабатывает только у GM, чтобы в комнате с несколькими игроками защита не снялась дважды
+        const role = await OBR.player.getRole();
+        if (role !== "GM") return;
+
+        isProcessingBurn = true;
+        try {
+            const targetBoundsMap = new Map();
+            for (const target of armoredTargets) {
+                targetBoundsMap.set(target.item.id, await OBR.scene.items.getItemBounds([target.item.id]));
+            }
+
+            const burnsToDelete = [];
+            const targetReductions = new Map(); // targetId -> { key, amount }
+
+            for (const burn of burnTokens) {
+                const burnBounds = await OBR.scene.items.getItemBounds([burn.id]);
+
+                // Небольшой внутренний отступ (10%), чтобы токены на соседних клетках не срабатывали случайно
+                const marginX = burnBounds.width * 0.1;
+                const marginY = burnBounds.height * 0.1;
+
+                for (const target of armoredTargets) {
+                    if (target.remainingAc <= 0) continue;
+
+                    const targetBounds = targetBoundsMap.get(target.item.id);
+
+                    const isTouching =
+                        (burnBounds.min.x + marginX) < targetBounds.max.x &&
+                        (burnBounds.max.x - marginX) > targetBounds.min.x &&
+                        (burnBounds.min.y + marginY) < targetBounds.max.y &&
+                        (burnBounds.max.y - marginY) > targetBounds.min.y;
+
+                    if (isTouching) {
+                        processedBurnIds.add(burn.id);
+                        setTimeout(() => processedBurnIds.delete(burn.id), 5000);
+
+                        burnsToDelete.push(burn.id);
+                        target.remainingAc -= 1;
+
+                        const existing = targetReductions.get(target.item.id);
+                        if (existing) {
+                            existing.amount += 1;
+                        } else {
+                            targetReductions.set(target.item.id, { key: target.acKey, amount: 1 });
+                        }
+
+                        console.log(
+                            `Эффект ${burn.name} снизил защиту (${target.acKey}) у ${target.item.name || "Без имени"} на 1!`
+                        );
+                        break; // Один токен эффекта расходуется на одну цель
+                    }
+                }
+            }
+
+            if (targetReductions.size > 0) {
+                const targetIds = Array.from(targetReductions.keys());
+                await OBR.scene.items.updateItems(targetIds, (tokensToUpdate) => {
+                    for (const t of tokensToUpdate) {
+                        const info = targetReductions.get(t.id);
+                        if (!info || !t.metadata[BUBBLES_METADATA_ID]) continue;
+
+                        const currentAc = Number(t.metadata[BUBBLES_METADATA_ID][info.key]);
+                        if (!Number.isNaN(currentAc) && currentAc > 0) {
+                            t.metadata[BUBBLES_METADATA_ID][info.key] = Math.max(0, currentAc - info.amount);
+                        }
+                    }
+                });
+            }
+
+            if (burnsToDelete.length > 0) {
+                await OBR.scene.items.deleteItems(burnsToDelete);
+            }
+        } catch (err) {
+            console.error("Ошибка обработки burn_effect_icon_high:", err);
+        } finally {
+            isProcessingBurn = false;
         }
     });
 });
