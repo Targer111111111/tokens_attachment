@@ -441,7 +441,7 @@ OBR.onReady(() => {
                 .scale({ x: dpi / texWidth, y: dpi / texHeight })
                 .layer("PROP")
                 .name("bamboo_young")
-                .description("st=3 com=35 mod=0")
+                .description("st=3 com=30 mod=0")
                 .build();
 
                 await OBR.scene.items.deleteItems([initialToken.id]);
