@@ -284,6 +284,9 @@ OBR.onReady(async () => {
     // Трекер активных аттачментов уязвимости: vulnId -> { targetId, originalAc, acKey, wasReduced }
     const activeVulnerabilities = new Map();
 
+    // Трекер координат токенов с эффектом электризации: targetId -> { x, y, remainder }
+    const electrifiedTargets = new Map();
+
     // Трекеры автосдвига аттачментов эффектов
     const knownAttachmentParents = new Map(); // itemId -> attachedTo
     const attachmentTimestamps = new Map();   // itemId -> время привязки (мс)
@@ -292,6 +295,7 @@ OBR.onReady(async () => {
     // Синхронизация состояния сцены при загрузке или смене карты
     async function syncSceneState() {
         activeVulnerabilities.clear();
+        electrifiedTargets.clear();
         knownAttachmentParents.clear();
         attachmentTimestamps.clear();
         stackWatchUntil.clear();
@@ -301,6 +305,7 @@ OBR.onReady(async () => {
 
         for (const item of items) {
             if (item.type !== "IMAGE" || !item.name) continue;
+            const lowerName = item.name.toLowerCase();
 
             // Запоминаем уже привязанные иконки эффектов (чтобы не двигались при загрузке)
             if (isStackableEffectAttachment(item)) {
@@ -311,7 +316,7 @@ OBR.onReady(async () => {
             }
 
             // Запоминаем уже висящие уязвимости
-            if (item.attachedTo && item.name.toLowerCase().includes("vulnerability_effect_icon_high")) {
+            if (item.attachedTo && lowerName.includes("vulnerability_effect_icon_high")) {
                 const savedAc = parseSavedAc(item.description);
                 const target = itemsById.get(item.attachedTo);
                 const acInfo = getArmorClassInfo(target);
@@ -322,6 +327,18 @@ OBR.onReady(async () => {
                         originalAc: savedAc,
                         acKey: acInfo.key,
                         wasReduced: savedAc > 1
+                    });
+                }
+            }
+
+            // Запоминаем текущие позиции токенов с уже висящей электризацией
+            if (item.attachedTo && lowerName.includes("electrified_effect_icon_high")) {
+                const target = itemsById.get(item.attachedTo);
+                if (target) {
+                    electrifiedTargets.set(target.id, {
+                        x: target.position.x,
+                        y: target.position.y,
+                        remainder: 0
                     });
                 }
             }
@@ -336,6 +353,7 @@ OBR.onReady(async () => {
             await syncSceneState();
         } else {
             activeVulnerabilities.clear();
+            electrifiedTargets.clear();
             knownAttachmentParents.clear();
             attachmentTimestamps.clear();
             stackWatchUntil.clear();
@@ -1201,9 +1219,9 @@ OBR.onReady(async () => {
     // ===================================================================
     // 6. АВТОСДВИГ АТТАЧМЕНТОВ ЭФФЕКТОВ ПРИ НАЛОЖЕНИИ (окно 1.5 сек)
     // ===================================================================
-    const STACK_WATCH_DURATION_MS = 1500; // 1.5 секунды после привязки
-    const STACK_SHIFT_CELLS = 0.5;        // Шаг сдвига вверх: полклетки
-    const STACK_OVERLAP_CELLS = 0.45;     // Порог наложения центров (чуть меньше шага)
+    const STACK_WATCH_DURATION_MS = 1500;
+    const STACK_SHIFT_CELLS = 0.5;
+    const STACK_OVERLAP_CELLS = 0.45;
 
     let isProcessingStacking = false;
     let pendingStackItems = null;
@@ -1223,7 +1241,6 @@ OBR.onReady(async () => {
             const now = Date.now();
             const currentIds = new Set(items.map((item) => item.id));
 
-            // Чистим трекеры от удалённых со сцены аттачментов
             for (const trackedId of Array.from(knownAttachmentParents.keys())) {
                 if (!currentIds.has(trackedId)) {
                     knownAttachmentParents.delete(trackedId);
@@ -1232,7 +1249,6 @@ OBR.onReady(async () => {
                 }
             }
 
-            // Группируем все участвующие иконки эффектов по их родительскому токену
             const byParent = new Map();
             let newlyAttachedFound = false;
 
@@ -1242,7 +1258,6 @@ OBR.onReady(async () => {
                 const currentParent = item.attachedTo || null;
                 const previousParent = knownAttachmentParents.get(item.id) || null;
 
-                // Если иконка только что привязалась (или перепривязалась к другому токену)
                 if (currentParent && currentParent !== previousParent) {
                     knownAttachmentParents.set(item.id, currentParent);
                     attachmentTimestamps.set(item.id, now);
@@ -1262,7 +1277,6 @@ OBR.onReady(async () => {
                 }
             }
 
-            // Удаляем просроченные окна отслеживания
             const activeWatchedIds = new Set();
             for (const [id, deadline] of Array.from(stackWatchUntil.entries())) {
                 if (now > deadline) {
@@ -1279,23 +1293,20 @@ OBR.onReady(async () => {
             const overlapThreshold = dpi * STACK_OVERLAP_CELLS;
             const maxShiftSteps = 12;
 
-            const positionShifts = new Map(); // itemId -> deltaY (отрицательный = вверх)
+            const positionShifts = new Map();
 
             for (const [, siblings] of byParent.entries()) {
                 if (siblings.length < 2) continue;
 
-                // Проверяем только тех родителей, у которых есть аттачменты в окне 1.5 сек
                 const watchedInGroup = siblings.filter((s) => activeWatchedIds.has(s.id));
                 if (watchedInGroup.length === 0) continue;
 
-                // Получаем точные визуальные центры всех значков на этом токене
                 const centers = new Map();
                 for (const s of siblings) {
                     const bounds = await OBR.scene.items.getItemBounds([s.id]);
                     centers.set(s.id, { x: bounds.center.x, y: bounds.center.y });
                 }
 
-                // Сортируем от более старых к более новым
                 watchedInGroup.sort((a, b) => {
                     const timeA = attachmentTimestamps.get(a.id) ?? 0;
                     const timeB = attachmentTimestamps.get(b.id) ?? 0;
@@ -1309,7 +1320,6 @@ OBR.onReady(async () => {
                     let candidateY = myCenter.y;
                     let stepsMoved = 0;
 
-                    // Сравниваем только с более ранними значками, чтобы старые не уезжали вверх
                     const olderSiblings = siblings.filter((other) => {
                         if (other.id === item.id) return false;
                         const otherTime = attachmentTimestamps.get(other.id) ?? 0;
@@ -1329,7 +1339,7 @@ OBR.onReady(async () => {
 
                         if (!overlaps) break;
 
-                        candidateY -= stepY; // Поднимаем на полклетки вверх
+                        candidateY -= stepY;
                         stepsMoved += 1;
                     }
 
@@ -1358,7 +1368,6 @@ OBR.onReady(async () => {
                 });
             }
 
-            // Повторная проверка через 350 мс на случай, если токен дозавершил позиционирование
             if (newlyAttachedFound) {
                 setTimeout(async () => {
                     if (stackWatchUntil.size > 0 && await OBR.scene.isReady()) {
@@ -1381,5 +1390,139 @@ OBR.onReady(async () => {
 
     OBR.scene.items.onChange((items) => {
         handleAttachmentStacking(items);
+    });
+
+    // ===================================================================
+    // 7. АТТАЧМЕНТ ЭЛЕКТРИЗАЦИИ (electrified_effect_icon_high)
+    //    За каждую пройденную клетку отнимает 1d4 (1–4) ХП у родителя
+    // ===================================================================
+    let isProcessingElectrified = false;
+    let pendingElectrifiedItems = null;
+
+    async function handleElectrifiedMovement(items) {
+        if (!items) return;
+        if (isProcessingElectrified) {
+            pendingElectrifiedItems = items;
+            return;
+        }
+
+        const role = await OBR.player.getRole();
+        if (role !== "GM") return;
+
+        isProcessingElectrified = true;
+        try {
+            const itemsById = new Map(items.map((item) => [item.id, item]));
+            const currentlyElectrifiedIds = new Set();
+
+            for (const item of items) {
+                if (item.type !== "IMAGE" || !item.name || !item.attachedTo) continue;
+                if (item.name.toLowerCase().includes("electrified_effect_icon_high")) {
+                    currentlyElectrifiedIds.add(item.attachedTo);
+                }
+            }
+
+            // Убираем из трекера токены, с которых сняли электризацию или удалили их
+            for (const trackedTargetId of Array.from(electrifiedTargets.keys())) {
+                if (!currentlyElectrifiedIds.has(trackedTargetId) || !itemsById.has(trackedTargetId)) {
+                    electrifiedTargets.delete(trackedTargetId);
+                }
+            }
+
+            if (currentlyElectrifiedIds.size === 0) return;
+
+            const dpi = await OBR.scene.grid.getDpi();
+            const damageByTarget = new Map(); // targetId -> { totalDamage, cellsMoved, rolls, name }
+
+            for (const targetId of currentlyElectrifiedIds) {
+                const target = itemsById.get(targetId);
+                if (!target) continue;
+
+                const prev = electrifiedTargets.get(targetId);
+
+                // Эффект только что привязали — фиксируем стартовую точку без урона
+                if (!prev) {
+                    electrifiedTargets.set(targetId, {
+                        x: target.position.x,
+                        y: target.position.y,
+                        remainder: 0
+                    });
+                    continue;
+                }
+
+                const dx = Math.abs(target.position.x - prev.x);
+                const dy = Math.abs(target.position.y - prev.y);
+
+                if (dx === 0 && dy === 0) continue;
+
+                // Расстояние в клетках по правилам сетки D&D (прямая и диагональ = 1 клетка)
+                const cellsDelta = Math.max(dx, dy) / dpi;
+                const totalCells = prev.remainder + cellsDelta;
+                const fullCells = Math.floor(totalCells + 0.05);
+                const newRemainder = Math.max(0, totalCells - fullCells);
+
+                // Обновляем запомненные координаты до await, чтобы наш же updateItems не сработал повторно
+                electrifiedTargets.set(targetId, {
+                    x: target.position.x,
+                    y: target.position.y,
+                    remainder: newRemainder
+                });
+
+                if (fullCells <= 0) continue;
+
+                const meta = target.metadata?.[BUBBLES_METADATA_ID];
+                if (!meta || meta.health === undefined || Number.isNaN(Number(meta.health))) {
+                    continue;
+                }
+
+                // Бросаем 1d4 за каждую пройденную клетку
+                const rolls = [];
+                let totalDamage = 0;
+                for (let i = 0; i < fullCells; i++) {
+                    const roll = Math.floor(Math.random() * 4) + 1;
+                    rolls.push(roll);
+                    totalDamage += roll;
+                }
+
+                damageByTarget.set(targetId, {
+                    totalDamage,
+                    cellsMoved: fullCells,
+                    rolls,
+                    name: target.name || "Без имени"
+                });
+            }
+
+            if (damageByTarget.size > 0) {
+                await OBR.scene.items.updateItems(Array.from(damageByTarget.keys()), (tokensToUpdate) => {
+                    for (const t of tokensToUpdate) {
+                        const info = damageByTarget.get(t.id);
+                        if (!info || !t.metadata?.[BUBBLES_METADATA_ID]) continue;
+
+                        const currentHp = Number(t.metadata[BUBBLES_METADATA_ID].health);
+                        if (!Number.isNaN(currentHp)) {
+                            t.metadata[BUBBLES_METADATA_ID].health = Math.max(0, currentHp - info.totalDamage);
+                        }
+                    }
+                });
+
+                for (const info of damageByTarget.values()) {
+                    console.log(
+                        `Электризация: ${info.name} прошёл ${info.cellsMoved} кл. Броски 1d4: [${info.rolls.join(", ")}] = ${info.totalDamage} урона!`
+                    );
+                }
+            }
+        } catch (err) {
+            console.error("Ошибка обработки electrified_effect_icon_high:", err);
+        } finally {
+            isProcessingElectrified = false;
+            if (pendingElectrifiedItems) {
+                const nextItems = pendingElectrifiedItems;
+                pendingElectrifiedItems = null;
+                handleElectrifiedMovement(nextItems);
+            }
+        }
+    }
+
+    OBR.scene.items.onChange((items) => {
+        handleElectrifiedMovement(items);
     });
 });
